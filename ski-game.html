@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>SkiFree-Style Skiing Game</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; overflow: hidden; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+  <script>
+    // === CONSTANTS ===
+    const STATES = { TITLE: 'TITLE', PLAYING: 'PLAYING', CRASHED: 'CRASHED', GAME_OVER: 'GAME_OVER' };
+    const OBJ = { TREE: 'TREE', ROCK: 'ROCK', MOGUL: 'MOGUL', JUMP: 'JUMP' };
+
+    const ACCEL = 0.4;
+    const FRICTION = 0.82;
+    const BASE_SPEED = 3;
+    const MAX_SPEED = 12;
+    const SPEED_INC = 0.0002;
+    const JUMP_POWER = 90;
+    const JUMP_DURATION = 55; // frames
+    const ROT_SPEED = 0.09; // radians per frame
+    const LAND_TOLERANCE = 0.52; // ~30 degrees in radians
+    const PARTICLE_POOL_SIZE = 120;
+    const SKIER_SCREEN_Y_RATIO = 0.4;
+
+    // Object hitboxes
+    const HITBOXES = {
+      [OBJ.TREE]:  { w: 28, h: 28 },
+      [OBJ.ROCK]:  { w: 20, h: 16 },
+      [OBJ.MOGUL]: { w: 14, h: 10 },
+      [OBJ.JUMP]:  { w: 50, h: 18 },
+    };
+
+    // === CANVAS SETUP ===
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    let W, H;
+
+    function resize() {
+      W = canvas.width  = window.innerWidth;
+      H = canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // === INPUT ===
+    const keys = {};
+    window.addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if (e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'Space') e.preventDefault();
+    });
+    window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+    // === STATE ===
+    let state, skier, worldY, speed, score, objects, particles;
+    let shakeIntensity, shakeDuration;
+    let trickPopups; // [{text, alpha, y}]
+    let frameCount;
+    let lastGenY; // worldY position of last generated chunk
+    let comboCount, lastTrickFrame;
+    let crashTimer;
+
+    function initGame() {
+      state = STATES.PLAYING;
+      worldY = 0;
+      speed = BASE_SPEED;
+      score = 0;
+      frameCount = 0;
+      lastGenY = 0;
+      shakeIntensity = 0;
+      shakeDuration = 0;
+      trickPopups = [];
+      comboCount = 0;
+      lastTrickFrame = -999;
+      crashTimer = 0;
+
+      skier = {
+        x: W / 2,           // world x
+        screenY: H * SKIER_SCREEN_Y_RATIO,
+        vx: 0,
+        rotation: 0,        // visual lean angle (radians)
+        airborne: false,
+        jumpT: 0,           // 0→1 progress
+        jumpHeight: 0,      // current Y offset (pixels up)
+        trickRotation: 0,   // accumulated rotation during trick
+        trickDir: 0,        // -1 or 1
+        crashed: false,
+      };
+
+      objects = [];
+      particles = [];
+      for (let i = 0; i < PARTICLE_POOL_SIZE; i++) {
+        particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, alpha: 0, size: 0 });
+      }
+
+      generateObjects(0, H * 3);
+    }
+
+    // === PROCEDURAL GENERATION ===
+    function generateObjects(fromY, toY) {
+      const LANE_W = W * 0.7;
+      const LANE_LEFT = W * 0.15;
+      let y = fromY + 200;
+      const types = [OBJ.TREE, OBJ.TREE, OBJ.ROCK, OBJ.MOGUL, OBJ.JUMP];
+
+      while (y < toY) {
+        // Decide how many in this cluster (1–3)
+        const count = 1 + Math.floor(Math.random() * 2.5);
+        const typeIdx = Math.random() < 0.25 ? 4 : Math.floor(Math.random() * 4); // slight jump bias
+        const type = types[typeIdx];
+        const isJump = type === OBJ.JUMP;
+
+        for (let i = 0; i < (isJump ? 1 : count); i++) {
+          const x = LANE_LEFT + Math.random() * LANE_W;
+          objects.push({ type, x, worldY: y + i * 55, hit: false });
+        }
+
+        const gap = 120 + Math.random() * 180;
+        y += gap;
+      }
+    }
+
+    // === PARTICLES ===
+    function spawnSnowParticle(x, y, baseVx) {
+      const p = particles.find(p => !p.active);
+      if (!p) return;
+      p.active = true;
+      p.x = x + (Math.random() - 0.5) * 10;
+      p.y = y;
+      p.vx = baseVx * 0.3 + (Math.random() - 0.5) * 2.5;
+      p.vy = (Math.random() - 0.5) * 1.5 - 0.5;
+      p.alpha = 0.85;
+      p.size = 1.5 + Math.random() * 2;
+    }
+
+    function updateParticles() {
+      for (const p of particles) {
+        if (!p.active) continue;
+        p.x += p.vx;
+        p.y += p.vy;
+        p.alpha -= 0.035;
+        if (p.alpha <= 0) p.active = false;
+      }
+    }
+
+    // === PHYSICS ===
+    function updateSkier(dt) {
+      if (skier.crashed) return;
+
+      // Lateral input
+      let inputX = 0;
+      if (keys['ArrowLeft'])  inputX -= 1;
+      if (keys['ArrowRight']) inputX += 1;
+
+      skier.vx += inputX * ACCEL;
+      skier.vx *= FRICTION;
+
+      // Clamp vx
+      skier.vx = Math.max(-10, Math.min(10, skier.vx));
+
+      // Move skier world X
+      skier.x += skier.vx;
+
+      // Clamp to screen
+      skier.x = Math.max(20, Math.min(W - 20, skier.x));
+
+      // Visual lean proportional to vx
+      if (!skier.airborne) {
+        skier.rotation = skier.vx * 0.07;
+      }
+
+      // Jump arc
+      if (skier.airborne) {
+        skier.jumpT += 1 / JUMP_DURATION;
+
+        // Trick rotation
+        if (keys['ArrowUp'])   skier.trickRotation -= ROT_SPEED;
+        if (keys['ArrowDown']) skier.trickRotation += ROT_SPEED;
+
+        skier.jumpHeight = JUMP_POWER * Math.sin(Math.PI * skier.jumpT);
+        skier.rotation = skier.trickRotation;
+
+        if (skier.jumpT >= 1) {
+          land();
+        }
+      }
+
+      // Snow carve particles
+      if (!skier.airborne && Math.abs(skier.vx) > 2.5) {
+        if (Math.random() < 0.4) {
+          const screenX = skier.x;
+          const screenY = skier.screenY + 12;
+          spawnSnowParticle(screenX, screenY, skier.vx);
+          if (Math.random() < 0.5) spawnSnowParticle(screenX - 5, screenY, skier.vx);
+        }
+      }
+    }
+
+    function launchJump() {
+      skier.airborne = true;
+      skier.jumpT = 0;
+      skier.jumpHeight = 0;
+      skier.trickRotation = 0;
+      skier.trickDir = 0;
+    }
+
+    function land() {
+      skier.airborne = false;
+      skier.jumpHeight = 0;
+
+      // Count flips: how many full 360s
+      const totalRot = Math.abs(skier.trickRotation);
+      const flips = Math.floor(totalRot / (Math.PI * 2));
+
+      // Check landing angle (normalized to [0, 2π])
+      let landAngle = ((skier.trickRotation % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      // Clean landing: near 0 or 2π (i.e., upright)
+      const cleanLanding = landAngle < LAND_TOLERANCE || landAngle > (Math.PI * 2 - LAND_TOLERANCE);
+
+      if (flips > 0 && !cleanLanding) {
+        // Over-rotated — crash
+        triggerCrash();
+        return;
+      }
+
+      skier.rotation = 0;
+
+      if (flips > 0) {
+        // Combo logic
+        const comboGap = frameCount - lastTrickFrame;
+        if (comboGap < 120) {
+          comboCount++;
+        } else {
+          comboCount = 1;
+        }
+        lastTrickFrame = frameCount;
+
+        const multiplier = 1 + (comboCount - 1) * 0.5;
+        const trickScore = Math.round(flips * 200 * multiplier + (cleanLanding ? 50 : 0));
+        score += trickScore;
+
+        const dir = skier.trickRotation < 0 ? 'BACK' : 'FRONT';
+        const flipWord = flips === 1 ? 'FLIP' : `${flips}x FLIP`;
+        let text = `${dir}${flipWord}! +${trickScore}`;
+        if (comboCount >= 2) text = `COMBO x${comboCount}! ` + text;
+
+        trickPopups.push({ text, alpha: 1.0, y: H * 0.35, vy: -0.5, timer: 0 });
+      }
+    }
+
+    function triggerCrash() {
+      if (skier.crashed) return;
+      skier.crashed = true;
+      skier.airborne = false;
+      skier.jumpHeight = 0;
+      shakeIntensity = 15;
+      shakeDuration = 30;
+
+      // Crash particles burst
+      for (let i = 0; i < 20; i++) {
+        const p = particles.find(p => !p.active);
+        if (!p) continue;
+        p.active = true;
+        p.x = skier.x + (Math.random() - 0.5) * 20;
+        p.y = skier.screenY + (Math.random() - 0.5) * 20;
+        const angle = Math.random() * Math.PI * 2;
+        const spd = 1 + Math.random() * 4;
+        p.vx = Math.cos(angle) * spd;
+        p.vy = Math.sin(angle) * spd;
+        p.alpha = 1;
+        p.size = 2 + Math.random() * 3;
+      }
+
+      state = STATES.CRASHED;
+      crashTimer = 90; // frames before showing game over
+    }
+
+    // === COLLISION ===
+    function checkCollisions() {
+      if (skier.crashed) return;
+
+      for (const obj of objects) {
+        if (obj.hit) continue;
+        const hb = HITBOXES[obj.type];
+        const screenObjY = obj.worldY - worldY + skier.screenY;
+
+        // Only check nearby objects
+        if (screenObjY < skier.screenY - 60 || screenObjY > skier.screenY + 60) continue;
+
+        const dx = Math.abs(skier.x - obj.x);
+        const dy = Math.abs((skier.screenY - skier.jumpHeight) - screenObjY);
+
+        if (dx < hb.w / 2 + 8 && dy < hb.h / 2 + 8) {
+          obj.hit = true;
+          if (obj.type === OBJ.JUMP) {
+            if (!skier.airborne) launchJump();
+          } else if (obj.type === OBJ.MOGUL) {
+            speed = Math.max(BASE_SPEED, speed * 0.85);
+          } else {
+            // TREE or ROCK — crash
+            triggerCrash();
+          }
+        }
+      }
+    }
+
+    // === GAME LOOP ===
+    let lastTime = 0;
+
+    function loop(ts) {
+      requestAnimationFrame(loop);
+      const rawDt = (ts - lastTime) / 1000;
+      lastTime = ts;
+      const dt = Math.min(rawDt, 0.05); // cap at 50ms to prevent spiral
+
+      update(dt, ts);
+      render();
+    }
+
+    function update(dt, ts) {
+      if (state === STATES.PLAYING || state === STATES.CRASHED) {
+        if (state === STATES.PLAYING) {
+          frameCount++;
+
+          // Increase speed
+          speed = Math.min(MAX_SPEED, speed + SPEED_INC);
+
+          // Advance world
+          worldY += speed;
+
+          // Generate more objects ahead
+          const genAhead = H * 3;
+          if (worldY + genAhead > lastGenY + H) {
+            generateObjects(lastGenY + H, worldY + genAhead);
+            lastGenY = worldY + genAhead - H;
+          }
+
+          // Cull old objects
+          objects = objects.filter(o => o.worldY > worldY - H * 0.5);
+
+          updateSkier(dt);
+          checkCollisions();
+          updateParticles();
+
+          // Update shake
+          if (shakeDuration > 0) {
+            shakeDuration--;
+            shakeIntensity *= 0.9;
+          } else {
+            shakeIntensity = 0;
+          }
+
+          // Trick popups
+          for (const tp of trickPopups) {
+            tp.alpha -= 0.012;
+            tp.y += tp.vy;
+            tp.timer++;
+          }
+          trickPopups = trickPopups.filter(t => t.alpha > 0);
+        }
+
+        if (state === STATES.CRASHED) {
+          crashTimer--;
+          updateParticles();
+          if (shakeIntensity > 0) {
+            shakeDuration--;
+            shakeIntensity *= 0.9;
+          }
+          if (crashTimer <= 0) {
+            state = STATES.GAME_OVER;
+          }
+        }
+      }
+    }
+
+    // === RENDERING ===
+    function render() {
+      ctx.save();
+
+      // Screen shake
+      if (shakeIntensity > 1) {
+        const sx = (Math.random() - 0.5) * shakeIntensity * 2;
+        const sy = (Math.random() - 0.5) * shakeIntensity * 2;
+        ctx.translate(sx, sy);
+      }
+
+      if (state === STATES.TITLE) {
+        drawTitle();
+      } else if (state === STATES.PLAYING || state === STATES.CRASHED) {
+        drawSlope();
+        drawObjects();
+        drawParticles();
+        drawSkier();
+        drawHUD();
+        drawTrickPopups();
+      } else if (state === STATES.GAME_OVER) {
+        drawSlope();
+        drawObjects();
+        drawParticles();
+        drawGameOver();
+      }
+
+      ctx.restore();
+    }
+
+    function drawSlope() {
+      // Background gradient
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, '#dce8f5');
+      grad.addColorStop(1, '#f0f8ff');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+
+      // Shadow streak lines for depth
+      ctx.save();
+      ctx.strokeStyle = 'rgba(100, 140, 200, 0.12)';
+      ctx.lineWidth = 1.5;
+      const lineSpacing = 55;
+      const offset = (worldY * 0.6) % lineSpacing;
+      for (let y = -lineSpacing + offset; y < H + lineSpacing; y += lineSpacing) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(W, y + 40);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawObjects() {
+      for (const obj of objects) {
+        const screenY = obj.worldY - worldY + skier.screenY;
+        if (screenY < -60 || screenY > H + 60) continue;
+
+        ctx.save();
+        ctx.translate(obj.x, screenY);
+
+        switch (obj.type) {
+          case OBJ.TREE:   drawTree(obj.hit);   break;
+          case OBJ.ROCK:   drawRock(obj.hit);   break;
+          case OBJ.MOGUL:  drawMogul();          break;
+          case OBJ.JUMP:   drawJump();           break;
+        }
+        ctx.restore();
+      }
+    }
+
+    function drawTree(hit) {
+      // Shadow
+      ctx.beginPath();
+      ctx.ellipse(5, 8, 14, 7, 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0,0,0,0.15)';
+      ctx.fill();
+      // Trunk
+      ctx.fillStyle = hit ? '#8B4513' : '#6B3A2A';
+      ctx.fillRect(-3, 2, 6, 12);
+      // Layers
+      const colors = ['#1a6b2a', '#228b3b', '#2eaa4a'];
+      const layers = [[0, 0, 16, -24], [0, -16, 13, -18], [0, -28, 10, -14]];
+      layers.forEach(([cx, cy, r, h], i) => {
+        ctx.beginPath();
+        ctx.moveTo(cx - r, cy);
+        ctx.lineTo(cx + r, cy);
+        ctx.lineTo(cx, cy + h);
+        ctx.closePath();
+        ctx.fillStyle = hit ? '#8fbc8f' : colors[i];
+        ctx.fill();
+      });
+    }
+
+    function drawRock(hit) {
+      ctx.beginPath();
+      ctx.ellipse(3, 5, 10, 7, 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0,0,0,0.12)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(-14, 4);
+      ctx.lineTo(-8, -8);
+      ctx.lineTo(4, -10);
+      ctx.lineTo(14, -4);
+      ctx.lineTo(10, 6);
+      ctx.lineTo(-10, 6);
+      ctx.closePath();
+      ctx.fillStyle = hit ? '#a0a0a0' : '#6a6a7a';
+      ctx.fill();
+      ctx.strokeStyle = hit ? '#c0c0c0' : '#888898';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      // Highlight
+      ctx.beginPath();
+      ctx.moveTo(-8, -6);
+      ctx.lineTo(2, -8);
+      ctx.lineTo(6, -2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    function drawMogul() {
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 14, 8, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#c8dff0';
+      ctx.fill();
+      ctx.strokeStyle = '#a0c0dd';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    function drawJump() {
+      // Ramp shape (trapezoid with 3D bevel)
+      ctx.beginPath();
+      ctx.moveTo(-30, 8);
+      ctx.lineTo(30, 8);
+      ctx.lineTo(20, -10);
+      ctx.lineTo(-30, -10);
+      ctx.closePath();
+      ctx.fillStyle = '#b0c8e0';
+      ctx.fill();
+      ctx.strokeStyle = '#8aafc8';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      // Bevel top
+      ctx.beginPath();
+      ctx.moveTo(-30, -10);
+      ctx.lineTo(20, -10);
+      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // Arrow
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.font = 'bold 10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('▲', 0, -1);
+    }
+
+    function drawSkier() {
+      const x = skier.x;
+      const y = skier.screenY - skier.jumpHeight;
+
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(skier.rotation);
+
+      // Shadow (only when airborne)
+      if (skier.airborne) {
+        const shadowY = skier.jumpHeight;
+        ctx.save();
+        ctx.translate(0, shadowY);
+        ctx.beginPath();
+        ctx.ellipse(0, 8, 10 + skier.jumpHeight * 0.1, 4, 0, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(0,0,0,${0.15 * (1 - skier.jumpT)})`;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      const crashed = skier.crashed;
+
+      // Skis
+      ctx.strokeStyle = crashed ? '#aa3311' : '#2244aa';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      // Left ski
+      ctx.beginPath();
+      ctx.moveTo(-8, 4);
+      ctx.lineTo(-8, 18);
+      ctx.stroke();
+      // Right ski
+      ctx.beginPath();
+      ctx.moveTo(8, 4);
+      ctx.lineTo(8, 18);
+      ctx.stroke();
+      // Ski tips (curved up)
+      ctx.beginPath();
+      ctx.arc(-8, 4, 3, Math.PI, 0);
+      ctx.strokeStyle = crashed ? '#cc4422' : '#3355cc';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(8, 4, 3, Math.PI, 0);
+      ctx.stroke();
+
+      // Body (torso)
+      ctx.strokeStyle = crashed ? '#cc2200' : '#dd4422';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 4);
+      ctx.lineTo(0, -8);
+      ctx.stroke();
+
+      // Arms / poles
+      ctx.strokeStyle = crashed ? '#888' : '#445566';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -4);
+      ctx.lineTo(-12, 6);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, -4);
+      ctx.lineTo(12, 6);
+      ctx.stroke();
+      // Pole tips
+      ctx.beginPath();
+      ctx.arc(-12, 8, 2, 0, Math.PI * 2);
+      ctx.fillStyle = '#778899';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(12, 8, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Head
+      ctx.beginPath();
+      ctx.arc(0, -13, 7, 0, Math.PI * 2);
+      ctx.fillStyle = crashed ? '#ffddcc' : '#ffddcc';
+      ctx.fill();
+      ctx.strokeStyle = crashed ? '#cc2200' : '#cc5533';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Helmet/goggles stripe
+      ctx.beginPath();
+      ctx.arc(0, -13, 7, -Math.PI * 0.8, -Math.PI * 0.2);
+      ctx.strokeStyle = crashed ? '#aa0000' : '#1144cc';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawParticles() {
+      for (const p of particles) {
+        if (!p.active) continue;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(255,255,255,${p.alpha})`;
+        ctx.fill();
+      }
+    }
+
+    function drawHUD() {
+      // Score
+      ctx.save();
+      ctx.font = 'bold 28px monospace';
+      ctx.fillStyle = '#1a2a4a';
+      ctx.shadowColor = 'rgba(255,255,255,0.8)';
+      ctx.shadowBlur = 4;
+      ctx.fillText(`SCORE: ${score}`, 18, 38);
+
+      // Speed
+      const kmh = Math.round((speed / MAX_SPEED) * 120 + 30);
+      ctx.font = 'bold 18px monospace';
+      ctx.fillStyle = '#2a3a5a';
+      ctx.fillText(`${kmh} km/h`, 18, 62);
+
+      ctx.restore();
+    }
+
+    function drawTrickPopups() {
+      for (const tp of trickPopups) {
+        ctx.save();
+        ctx.globalAlpha = tp.alpha;
+        ctx.font = 'bold 30px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#ff9900';
+        ctx.strokeStyle = '#442200';
+        ctx.lineWidth = 3;
+        ctx.strokeText(tp.text, W / 2, tp.y);
+        ctx.fillText(tp.text, W / 2, tp.y);
+        ctx.restore();
+      }
+    }
+
+    function drawTitle() {
+      // Background
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, '#a8ccee');
+      grad.addColorStop(1, '#e8f4ff');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+
+      // Shadow lines
+      ctx.strokeStyle = 'rgba(100, 140, 200, 0.15)';
+      ctx.lineWidth = 1.5;
+      for (let y = 0; y < H; y += 55) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(W, y + 40);
+        ctx.stroke();
+      }
+
+      // Title
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 72px sans-serif';
+      ctx.strokeStyle = '#1a4080';
+      ctx.lineWidth = 5;
+      ctx.strokeText('SKI FREE', W / 2, H / 2 - 80);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('SKI FREE', W / 2, H / 2 - 80);
+
+      ctx.font = 'bold 24px sans-serif';
+      ctx.fillStyle = '#2255aa';
+      ctx.fillText('dodge obstacles · hit jumps · land tricks', W / 2, H / 2 - 30);
+
+      ctx.font = '18px sans-serif';
+      ctx.fillStyle = '#334466';
+      const lines = [
+        '← → Arrow Keys: Steer',
+        '↑ ↓ Arrow Keys (in air): Flip',
+        'Land upright to score!',
+      ];
+      lines.forEach((line, i) => {
+        ctx.fillText(line, W / 2, H / 2 + 30 + i * 30);
+      });
+
+      // Blinking start prompt
+      const blink = Math.floor(Date.now() / 600) % 2 === 0;
+      if (blink) {
+        ctx.font = 'bold 28px sans-serif';
+        ctx.fillStyle = '#ff6600';
+        ctx.fillText('Press SPACE or ENTER to Start', W / 2, H / 2 + 140);
+      }
+
+      ctx.restore();
+    }
+
+    function drawGameOver() {
+      // Darken
+      ctx.fillStyle = 'rgba(0,0,20,0.65)';
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.save();
+      ctx.textAlign = 'center';
+
+      ctx.font = 'bold 64px sans-serif';
+      ctx.strokeStyle = '#440000';
+      ctx.lineWidth = 5;
+      ctx.strokeText('WIPED OUT!', W / 2, H / 2 - 90);
+      ctx.fillStyle = '#ff3300';
+      ctx.fillText('WIPED OUT!', W / 2, H / 2 - 90);
+
+      ctx.font = 'bold 36px sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(`Final Score: ${score}`, W / 2, H / 2 - 20);
+
+      const kmh = Math.round((speed / MAX_SPEED) * 120 + 30);
+      ctx.font = '22px sans-serif';
+      ctx.fillStyle = '#aaccee';
+      ctx.fillText(`Top Speed: ${kmh} km/h`, W / 2, H / 2 + 30);
+
+      const blink = Math.floor(Date.now() / 600) % 2 === 0;
+      if (blink) {
+        ctx.font = 'bold 26px sans-serif';
+        ctx.fillStyle = '#ffcc00';
+        ctx.fillText('Press SPACE or ENTER to Play Again', W / 2, H / 2 + 90);
+      }
+
+      ctx.restore();
+    }
+
+    // === TITLE / RESTART INPUT ===
+    window.addEventListener('keydown', e => {
+      if (e.code === 'Space' || e.code === 'Enter') {
+        if (state === STATES.TITLE || state === STATES.GAME_OVER) {
+          initGame();
+        }
+      }
+    });
+
+    // Touch support
+    let touchStartX = null;
+    canvas.addEventListener('touchstart', e => {
+      touchStartX = e.touches[0].clientX;
+      if (state === STATES.TITLE || state === STATES.GAME_OVER) initGame();
+    });
+    canvas.addEventListener('touchmove', e => {
+      e.preventDefault();
+      if (touchStartX === null) return;
+      const dx = e.touches[0].clientX - touchStartX;
+      if (dx < -10) { keys['ArrowLeft'] = true; keys['ArrowRight'] = false; }
+      else if (dx > 10) { keys['ArrowRight'] = true; keys['ArrowLeft'] = false; }
+      else { keys['ArrowLeft'] = false; keys['ArrowRight'] = false; }
+    }, { passive: false });
+    canvas.addEventListener('touchend', () => {
+      touchStartX = null;
+      keys['ArrowLeft'] = false;
+      keys['ArrowRight'] = false;
+    });
+
+    // === INIT ===
+    state = STATES.TITLE;
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
